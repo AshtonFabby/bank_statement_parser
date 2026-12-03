@@ -111,3 +111,58 @@ def test_right_aligned_history_with_separate_year_and_space_thousands(explicit_y
     assert df.attrs["extraction_audit"] == dict(
         source_transactions=4, extracted_transactions=4, validated_transactions=4,
     )
+
+
+def test_trailing_footer_only_page_is_skipped():
+    buffer = io.BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=(600, 800))
+
+    def row(y, date, description, credit="", debit="", fee="", balance=""):
+        pdf.drawString(25, y, date)
+        pdf.drawString(85, y, description)
+        for x, value in zip((345, 420, 485, 560), (credit, debit, fee, balance)):
+            pdf.drawRightString(x, y, value)
+
+    pdf.setFont("Helvetica", 7)
+    pdf.drawString(25, 780, "www.standardbank.co.za Transactions")
+    pdf.drawString(25, 760, "Account: Current Acc 42-158-602-8")
+    pdf.drawString(25, 740, "Transaction date range: 5 June 2026 - 2 December 2026")
+    row(700, "Date", "Description", "In (R)", "Out (R)", "Bank fees (R)", "Balance (R)")
+    row(680, "2026", "")
+    row(660, "05 Jun", "DEPOSIT", "+ 1 000.00", balance="1 000.00")
+    row(640, "02 Dec", "PAYMENT", debit="- 250.00", balance="750.00")
+    pdf.drawString(25, 40, "# These fees are zero rated")
+    pdf.showPage()
+    pdf.setFont("Helvetica", 7)
+    pdf.drawString(25, 780, "The Standard Bank of South Africa Limited (Reg. No. 1962/000738/06.")
+    pdf.drawString(25, 765, "to the Code of Banking Practice of the Banking Association South Africa.")
+    pdf.save()
+    buffer.seek(0)
+
+    account, df = get_parser(buffer).parse()
+    assert account.account_number == "421586028"
+    assert len(df) == 2
+    assert (df.Balance.diff() - df.Credit + df.Debit).iloc[1:].abs().max() < .01
+    assert df.attrs["extraction_audit"] == dict(
+        source_transactions=2, extracted_transactions=2, validated_transactions=2,
+    )
+
+
+def test_missing_columns_on_non_footer_page_still_raises():
+    buffer = io.BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=(600, 800))
+    pdf.setFont("Helvetica", 7)
+    pdf.drawString(25, 780, "www.standardbank.co.za Transactions")
+    pdf.drawString(25, 760, "Account: Current Acc 42-158-602-8")
+    pdf.drawString(25, 740, "Transaction date range: 5 June 2026 - 2 December 2026")
+    pdf.drawString(25, 700, "Date Description In (R) Out (R) Bank fees (R) Balance (R)")
+    pdf.drawString(25, 680, "2026")
+    pdf.drawString(25, 660, "05 Jun DEPOSIT + 1 000.00 1 000.00")
+    pdf.showPage()
+    pdf.setFont("Helvetica", 7)
+    pdf.drawString(25, 700, "Unexpected transaction text without column header")
+    pdf.save()
+    buffer.seek(0)
+
+    with pytest.raises(ValueError, match="Missing Standard Bank history columns"):
+        get_parser(buffer).parse()

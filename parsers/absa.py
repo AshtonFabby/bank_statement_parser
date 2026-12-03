@@ -36,10 +36,14 @@ class ABSAParser(BaseBankParser):
     DATE_PATTERN_YYMMDD = re.compile(r"^\d{4,}\s+(\d{2})(\d{2})(\d{2})\s+")  # YYMMDD (Business Integrator)
     # Amount pattern for cheque statements - space as thousands separator (e.g. "11 236.59-")
     AMOUNT_PATTERN = re.compile(r"-?[\d\s,]+\.\d{2}-?")
-    # Amount pattern for Transaction History - comma/space as thousands separator (e.g. "-6,000.00" or "-R4 482.32")
-    # Also handles R prefix: -R115.00, R5 300.00 (space as thousands sep)
-    # Pattern: optional minus, optional R, digits with optional comma/space thousands separators, decimal
-    TH_AMOUNT_PATTERN = re.compile(r"-?R?\s*(?:\d{1,3}(?:[,\s]\d{3})*|\d{4,})\.\d{2}")
+    # Amount pattern for Transaction History - comma/space as thousands separator
+    # Space thousands separators are only allowed with a standalone R prefix so
+    # trailing digits in descriptions (e.g. "40-9676-5222 200,000.00") are not
+    # merged into the amount.
+    TH_AMOUNT_PATTERN = re.compile(
+        r"(?<![A-Za-z0-9])-?R\s*(?:\d{1,3}(?:,\d{3})+|\d{1,3}(?:\s\d{3})+|\d+)\.\d{2}(?![.\d])"
+        r"|(?<!\d)-?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}(?![.\d])"
+    )
     # Footer markers that signal end of transaction section on a page
     FOOTER_MARKERS = ["SERVICE FEE:", "MNTHLY ACCT FEE", "CHARGE: A =", "* = VAT", "INTEREST RATE"]
     # Lines to skip in Transaction History format
@@ -155,6 +159,29 @@ class ABSAParser(BaseBankParser):
             if th_match2:
                 account_number = th_match2.group(1)
 
+        # Transaction History 2-column letterhead: "ABSA" on line 2 followed by
+        # address + 10-digit account number at the end of line 3.
+        if not account_number and "transaction history" in first_page.lower():
+            header_end = re.search(
+                r"(?:Current\s+balance|Statement\s+for\s+Period|Date:)",
+                first_page,
+                re.IGNORECASE,
+            )
+            header = first_page[:header_end.start()] if header_end else first_page[:500]
+            th_match3 = re.search(
+                r"\bABSA\s*\n[^\n]*?\b(\d{10})\b",
+                header,
+                re.IGNORECASE,
+            )
+            if not th_match3:
+                th_match3 = re.search(
+                    r"(?:^|\s)(\d{10})\s*$",
+                    header,
+                    re.MULTILINE,
+                )
+            if th_match3:
+                account_number = th_match3.group(1)
+
         # Get account type
         if self._detect_format(first_page) == "business_integrator":
             account_type = "Business Integrator"
@@ -229,20 +256,30 @@ class ABSAParser(BaseBankParser):
         Charge lines appear on separate lines in parentheses: ( 40,00 )
         or inline: PayShap Ext Debit ( 8,50 ) -2,000.00 -489,967.70
         """
-        rows = []
-        # Inline charge pattern to strip before parsing amounts
+        rows: list[dict] = []
+        current_tx: dict | None = None
+        # Inline charge pattern to strip before parsing amounts / continuations
         inline_charge = re.compile(r"\(\s*[\d,]+\s*\)")
+        footer_ts_pattern = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\b")
+        page_footer_pattern = re.compile(r"^Page\s+\d+\b", re.IGNORECASE)
 
         for page_text in self._iterate_pages():
+            in_table = False
             for line in page_text.split("\n"):
                 line = line.strip()
                 if not line:
                     continue
 
-                # Skip non-transaction lines
-                if self.TH_SKIP_PATTERN.match(line):
+                if footer_ts_pattern.match(line) or page_footer_pattern.match(line):
                     continue
+
+                if "Balance Carried" in line:
+                    current_tx = None
+                    in_table = False
+                    continue
+
                 if "Date:" in line and "Transaction" in line:
+                    in_table = True
                     continue
 
                 # Handle Balance Brought Forward (no date prefix)
@@ -253,13 +290,22 @@ class ABSAParser(BaseBankParser):
                         rows.append(create_transaction_row(
                             "", "Balance Brought Forward", 0.0, 0.0, balance
                         ))
+                    in_table = True
+                    current_tx = None
                     continue
 
                 # Must start with YYYY-MM-DD
                 date_match = self.DATE_PATTERN_YMD.match(line)
                 if not date_match:
+                    if in_table and current_tx is not None:
+                        extra = inline_charge.sub("", line).strip()
+                        extra = re.sub(r"\s+", " ", extra)
+                        if extra:
+                            desc = current_tx["Description"]
+                            current_tx["Description"] = f"{desc} {extra}".strip() if desc else extra
                     continue
 
+                in_table = True
                 year, month, day = date_match.group(1), date_match.group(2), date_match.group(3)
                 date_str = f"{day}/{month}/{year}"
                 rest_of_line = line[date_match.end():].strip()
@@ -281,6 +327,7 @@ class ABSAParser(BaseBankParser):
                         # Clean trailing R-prefixed fragments
                         description = re.sub(r'\s*-?R\d+\s*$', '', description).strip()
                         rows.append(create_transaction_row(date_str, description, 0.0, 0.0, balance))
+                        current_tx = rows[-1]
                     continue
 
                 # Get raw amount strings to preserve sign information
@@ -311,6 +358,7 @@ class ABSAParser(BaseBankParser):
                     credit = amount_val
 
                 rows.append(create_transaction_row(date_str, description, debit, credit, balance))
+                current_tx = rows[-1]
 
         return pd.DataFrame(rows)
 

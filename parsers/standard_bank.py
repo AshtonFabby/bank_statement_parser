@@ -845,6 +845,7 @@ class StandardBankParser(BaseBankParser):
         previous_month = 0
         separate_year = bool(re.search(r"^20\d{2}$", self._extract_first_page_text(), re.MULTILINE))
         money = re.compile(r"[+-]?\s*(?:\d{1,3}(?:[ ,]\d{3})+|\d+)(?:\.\d{1,2})?")
+        saw_header = False
         with pdfplumber.open(self.pdf_file) as pdf:
             for page in pdf.pages:
                 lines = page.extract_text_lines(keep_blank_chars=True)
@@ -853,7 +854,19 @@ class StandardBankParser(BaseBankParser):
                     line["text"],
                 )), None)
                 if header is None:
+                    first_nonempty = next(
+                        (line["text"].strip() for line in lines if line["text"].strip()),
+                        "",
+                    )
+                    if saw_header and (
+                        not first_nonempty
+                        or first_nonempty.startswith("#")
+                        or self.BIZ_FOOTER_PATTERN.match(first_nonempty)
+                    ):
+                        page.flush_cache()
+                        continue
                     raise ValueError("Missing Standard Bank history columns")
+                saw_header = True
                 headings = {word["text"]: word for word in page.extract_words()
                             if abs(word["top"] - header["top"]) < 3}
                 boundaries = [headings[name]["x0"] - 2

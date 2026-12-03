@@ -62,6 +62,10 @@ class InvestecParser(BaseBankParser):
         "aregisteredcreditprovider",
         "australiabotswanacanada",
         "ofpwcourexternalauditors",
+        "investecbanklimited,registrationnumber",
+        "provider,andamemberofthejse",
+        "areavailableonrequestorvisitinvesteccobp",
+        "codeofbankingpractice",
         # Call-deposit statement footer (otherwise merged into the last
         # transaction's description by the text fallback).
         "growyoursavings",
@@ -305,6 +309,27 @@ class InvestecParser(BaseBankParser):
                 )
             return None
 
+        if "interestaccrued" in line_nosp and "closingbalanceincludinginterest" in line_nosp:
+            date_info = self._find_date_at_start(line)
+            dr_cr = list(self.AMOUNT_DRCR_PATTERN.finditer(line))
+            if date_info and len(dr_cr) >= 2 and rows:
+                interest_amt = self._clean_amount(dr_cr[0].group(1))
+                interest_typ = dr_cr[0].group(2).upper()
+                closing_amt = self._clean_amount(dr_cr[-1].group(1))
+                closing_typ = dr_cr[-1].group(2).upper()
+                debit = interest_amt if interest_typ == "DR" else 0.0
+                credit = interest_amt if interest_typ == "CR" else 0.0
+                closing_bal = closing_amt if closing_typ == "CR" else -closing_amt
+                if abs(round(rows[-1]["Balance"] + credit - debit, 2) - closing_bal) < 0.01:
+                    return create_transaction_row(
+                        self._parse_date_from_match(date_info),
+                        "Interest Accrued",
+                        debit,
+                        credit,
+                        closing_bal,
+                    )
+            return None
+
         if "closingbalance" in line_nosp:
             return None
 
@@ -488,13 +513,14 @@ class InvestecParser(BaseBankParser):
         if cached is not None:
             return cached
         first = self._extract_first_page_text().lower()
+        first_nosp = first.replace(" ", "")
         if "investec business online" in first:
             # Transaction-history export (any account type). Signed "- R x"
             # amounts, most-recent-first ordering, no opening balance.
             fmt = "th_export"
         elif "corporate card account statement" in first:
             fmt = "corporate_card"
-        elif "call deposit" in first or "electronic account number" in first:
+        elif "calldeposit" in first_nosp or "electronicaccountnumber" in first_nosp:
             fmt = "call_deposit"
         else:
             fmt = "business"
@@ -781,6 +807,14 @@ class InvestecParser(BaseBankParser):
         rows.reverse()
         return pd.DataFrame(rows)
 
+    @staticmethod
+    def _strip_page_header(lines: list[str]) -> list[str]:
+        """Drop the repeating statement header block above the column header."""
+        for idx, line in enumerate(lines):
+            if line.strip().lower().replace(" ", "").startswith("datedescriptionamountbalance"):
+                return lines[idx + 1 :]
+        return lines
+
     def _iter_transaction_lines(self):
         """Yield transaction text lines from the PDF, routed by layout.
 
@@ -796,11 +830,13 @@ class InvestecParser(BaseBankParser):
             return
 
         if fmt == "call_deposit":
+            all_lines: list[str] = []
             for text in self._get_page_texts():
                 if not text:
                     continue
-                for line in self._merge_multiline(text.split("\n")):
-                    yield line
+                all_lines.extend(self._strip_page_header(text.split("\n")))
+            for line in self._merge_multiline(all_lines):
+                yield line
             return
 
         # business: table-preferred, ignoring spurious tables and falling
