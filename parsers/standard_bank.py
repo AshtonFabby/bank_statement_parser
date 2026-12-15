@@ -17,8 +17,8 @@ class StandardBankParser(BaseBankParser):
         ("standard bank", 2),
         ("standardbank", 3),
         ("standard bank of south africa", 10),
-        ("www.standardbank.co.za", 10),
-        ("0860 123 000", 10),
+        ("www.standardbank.co.za", 25),
+        ("0860 123 000", 25),
     ]
 
     # Date format: "17 Nov 22" (DD MMM YY) or "17 Jul 25"
@@ -28,7 +28,7 @@ class StandardBankParser(BaseBankParser):
     )
     # Date format for transactional history: "09 Feb 2026" (DD MMM YYYY)
     DATE_PATTERN_4Y = re.compile(
-        r"^(\d{2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)\s+(\d{4})(?:\s|$)",
+        r"^(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)\s+(\d{4})(?:\s|$)",
         re.IGNORECASE,
     )
     # Date format for transactional history without year on date line: "22 Oct"
@@ -221,7 +221,7 @@ class StandardBankParser(BaseBankParser):
         """Detect which Standard Bank statement format this is."""
         first_page = self._extract_first_page_text()
 
-        if re.search(r"Date\s+Description\s+In \(R\)\s+Out \(R\)", first_page):
+        if re.search(r"Date\s+Description\s+In\s+\(R\)\s+Out\s+\(R\)", first_page):
             return "history_description_columns"
 
         if re.search(r"Payments\s+Deposits\s+Bank fees\s+Balance", first_page, re.IGNORECASE):
@@ -271,9 +271,9 @@ class StandardBankParser(BaseBankParser):
     def _parse_sa_amount(self, amt_str: str) -> float:
         """Parse SA-format amount (comma decimal, space thousands) to float."""
         s = amt_str.strip()
-        neg = s.startswith("-")
-        s = s.lstrip("+-").strip()
-        s = s.replace(" ", "").replace(",", ".")
+        neg = s.startswith("-") or s.startswith("\u2212")
+        s = s.lstrip("+-\u2212").strip()
+        s = re.sub(r"\s+", "", s).replace(",", ".")
         val = float(s)
         return -val if neg else val
 
@@ -406,7 +406,7 @@ class StandardBankParser(BaseBankParser):
                     day = date_match.group(1)
                     month = MONTH_MAP.get(date_match.group(2).lower(), "01")
                     year = date_match.group(3)
-                    date_str = f"{day}/{month}/{year}"
+                    date_str = f"{day.zfill(2)}/{month}/{year}"
                     current_year = year
                     prev_month_num = self.MONTH_ORDER.get(date_match.group(2).lower(), 0)
                 else:
@@ -831,11 +831,93 @@ class StandardBankParser(BaseBankParser):
             df = self._extract_transactions_regular()
         return self._normalise_chronological_order(df)
 
+    @staticmethod
+    def _norm_history_char(ch: str) -> str:
+        """Normalize non-breaking spaces and Unicode minus in history cells."""
+        if ch in ("\u00a0", "\u202f"):
+            return " "
+        if ch == "\u2212":
+            return "-"
+        return ch
+
+    def _parse_history_amount(self, value: str) -> float:
+        """Parse an amount from history_description_columns (SA comma or period decimal)."""
+        if re.search(r",\d{1,2}$", value):
+            return self._parse_sa_amount(value)
+        return self._clean_amount(value)
+
+    def _is_history_page_right_aligned(
+        self,
+        lines: list[dict],
+        header: dict,
+        headings: dict[str, dict],
+        currency_ends: list[float],
+        *,
+        separate_year: bool,
+        default: bool,
+    ) -> bool:
+        """Detect whether numeric columns right-align to '(R)' or left-align to column starts."""
+        if separate_year:
+            return True
+        if len(currency_ends) != 4:
+            return False
+
+        desc_left = headings["Description"]["x0"] - 2
+        left_edges = [headings[name]["x0"] for name in ("In", "Out", "Bank", "Balance")]
+        right_hits = 0
+        left_hits = 0
+
+        for line in lines:
+            if line["top"] <= header["bottom"]:
+                continue
+            stripped = line["text"].strip()
+            if stripped.startswith("#") or self.BIZ_FOOTER_PATTERN.match(stripped):
+                break
+            date_text = "".join(
+                self._norm_history_char(c["text"])
+                for c in line["chars"]
+                if c["x0"] < desc_left
+            ).strip()
+            if not (
+                self.DATE_PATTERN_4Y.fullmatch(date_text)
+                or self.DATE_PATTERN_NO_YEAR.fullmatch(date_text)
+            ):
+                continue
+
+            body_chars = [
+                c for c in line["chars"]
+                if c["x0"] >= desc_left and not c["text"].isspace()
+            ]
+            runs: list[list[dict]] = []
+            for c in body_chars:
+                if not runs:
+                    runs.append([c])
+                    continue
+                prev = runs[-1][-1]
+                avg_char_width = max(1.0, prev["x1"] - prev["x0"])
+                if c["x0"] - prev["x1"] > max(6.0, avg_char_width * 2.0):
+                    runs.append([c])
+                else:
+                    runs[-1].append(c)
+
+            for run in runs[-2:]:
+                run_x0 = run[0]["x0"]
+                run_x1 = run[-1]["x1"]
+                if min(abs(run_x1 - edge) for edge in currency_ends) <= 3.0:
+                    right_hits += 1
+                if min(abs(run_x0 - edge) for edge in left_edges) <= 3.0:
+                    left_hits += 1
+
+        if right_hits != left_hits:
+            return right_hits > left_hits
+        return default
+
     def _extract_history_description_columns(self) -> pd.DataFrame:
         """Read the Description/In/Out history export by column position.
 
-        Amounts can omit decimal places, and references can contain numbers.
-        Bank fees are annotations; posted fees have their own Out rows.
+        Amounts can omit decimal places or use SA comma decimals, and references
+        can contain numbers. Bank fees are annotations; posted fees have their
+        own Out rows.
         """
         import pdfplumber
 
@@ -844,13 +926,25 @@ class StandardBankParser(BaseBankParser):
         current_year = self._extract_year_from_date_range()
         previous_month = 0
         separate_year = bool(re.search(r"^20\d{2}$", self._extract_first_page_text(), re.MULTILINE))
-        money = re.compile(r"[+-]?\s*(?:\d{1,3}(?:[ ,]\d{3})+|\d+)(?:\.\d{1,2})?")
+        money = re.compile(
+            r"[+-]?\s*(?:"
+            r"(?:\d{1,3}(?: \d{3})+|\d+),\d{1,2}"
+            r"|(?:\d{1,3}(?:[ ,]\d{3})+|\d+)(?:\.\d{1,2})?"
+            r")"
+        )
+        signed_money_suffix = re.compile(
+            r"([+-]\s*(?:"
+            r"(?:\d{1,3}(?: \d{3})+|\d+),\d{1,2}"
+            r"|(?:\d{1,3}(?:[ ,]\d{3})+|\d+)(?:\.\d{1,2})?"
+            r"))$"
+        )
         saw_header = False
+        prev_right_aligned = False
         with pdfplumber.open(self.pdf_file) as pdf:
             for page in pdf.pages:
                 lines = page.extract_text_lines(keep_blank_chars=True)
                 header = next((line for line in lines if re.search(
-                    r"Date\s+Description\s+In \(R\)\s+Out \(R\)\s+Bank fees \(R\)\s+Balance \(R\)",
+                    r"Date\s+Description\s+In\s+\(R\)\s+Out\s+\(R\)\s+Bank\s+fees\s+\(R\)\s+Balance\s+\(R\)",
                     line["text"],
                 )), None)
                 if header is None:
@@ -867,39 +961,66 @@ class StandardBankParser(BaseBankParser):
                         continue
                     raise ValueError("Missing Standard Bank history columns")
                 saw_header = True
-                headings = {word["text"]: word for word in page.extract_words()
-                            if abs(word["top"] - header["top"]) < 3}
-                boundaries = [headings[name]["x0"] - 2
-                              for name in ("Description", "In", "Out", "Bank", "Balance")]
-                if separate_year:
-                    # The year-band export right-aligns numbers with the end
-                    # of each heading, including its currency suffix.
-                    currency_ends = [word["x1"] for word in page.extract_words()
-                                     if word["text"] == "(R)"
-                                     and abs(word["top"] - header["top"]) < 3]
+                header_words = [
+                    word for word in page.extract_words()
+                    if abs(word["top"] - header["top"]) < 3
+                ]
+                headings = {word["text"]: word for word in header_words}
+                currency_ends = sorted(
+                    word["x1"] for word in header_words if word["text"].endswith("(R)")
+                )
+                right_aligned = self._is_history_page_right_aligned(
+                    lines, header, headings, currency_ends,
+                    separate_year=separate_year, default=prev_right_aligned,
+                )
+                prev_right_aligned = right_aligned
+                if right_aligned and len(currency_ends) == 4:
+                    # Right-aligned exports align numbers with the '(R)' end
+                    # of each heading.
                     credit_end, debit_end, fee_end, _ = currency_ends
                     boundaries = [headings["Description"]["x0"] - 2,
                                   credit_end - (debit_end - credit_end) + 2,
                                   credit_end + 2, debit_end + 2, fee_end + 2]
+                else:
+                    credit_end = None
+                    boundaries = [headings[name]["x0"] - 2
+                                  for name in ("Description", "In", "Out", "Bank", "Balance")]
                 current = None
                 for line in lines:
                     if line["top"] <= header["bottom"]:
                         continue
-                    if line["text"].startswith("#") or self.BIZ_FOOTER_PATTERN.match(line["text"]):
+                    stripped_line = line["text"].lstrip()
+                    if stripped_line.startswith("#") or self.BIZ_FOOTER_PATTERN.match(stripped_line):
                         break
-                    cells = [[] for _ in range(6)]
+                    raw_cells = [[] for _ in range(6)]
                     for char in line["chars"]:
-                        cells[sum(char["x0"] >= edge for edge in boundaries)].append(char["text"])
-                    description_and_credit = "".join(cells[1] + cells[2]).strip()
-                    cells = ["".join(cell).strip() for cell in cells]
-                    if separate_year and re.search(r"[A-Za-z]", cells[2]):
+                        raw_cells[sum(char["x0"] >= edge for edge in boundaries)].append(char)
+                    description_and_credit = "".join(
+                        self._norm_history_char(char["text"])
+                        for char in raw_cells[1] + raw_cells[2]
+                    ).strip()
+                    cells = [
+                        "".join(self._norm_history_char(char["text"]) for char in cell).strip()
+                        for cell in raw_cells
+                    ]
+                    if right_aligned and credit_end is not None and cells[2]:
                         # Long descriptions can extend into the unused part
                         # of the In column. Preserve that text, separating a
-                        # credit only at its explicit sign and numeric suffix.
-                        credit = re.search(money.pattern.replace("[+-]?", "[+-]", 1) + r"$", cells[2])
-                        cells[1] = (description_and_credit[:-len(credit.group())].strip()
-                                    if credit else description_and_credit)
-                        cells[2] = credit.group() if credit else ""
+                        # credit only when the rightmost chars align to credit_end
+                        # and carry a signed money suffix.
+                        credit_chars = [c for c in raw_cells[2] if not c["text"].isspace()]
+                        if not credit_chars or abs(credit_chars[-1]["x1"] - credit_end) > 5.0:
+                            cells[1] = description_and_credit
+                            cells[2] = ""
+                        elif not money.fullmatch(cells[2]):
+                            credit = signed_money_suffix.search(cells[2])
+                            if credit:
+                                credit_str = credit.group(1)
+                                cells[1] = description_and_credit[:-len(credit_str)].strip()
+                                cells[2] = credit_str.strip()
+                            else:
+                                cells[1] = description_and_credit
+                                cells[2] = ""
                     if self.YEAR_LINE_PATTERN.fullmatch(cells[0]) and not any(cells[1:]):
                         current_year = cells[0]
                         previous_month = 0
@@ -926,9 +1047,9 @@ class StandardBankParser(BaseBankParser):
                         previous_month = month_number
                         current = create_transaction_row(
                             f"{day.zfill(2)}/{MONTH_MAP[month.lower()]}/{current_year}", cells[1],
-                            abs(self._clean_amount(cells[3])) if cells[3] else 0.0,
-                            abs(self._clean_amount(cells[2])) if cells[2] else 0.0,
-                            self._clean_amount(cells[5]),
+                            abs(self._parse_history_amount(cells[3])) if cells[3] else 0.0,
+                            abs(self._parse_history_amount(cells[2])) if cells[2] else 0.0,
+                            self._parse_history_amount(cells[5]),
                         )
                         rows.append(current)
                     elif current is not None and cells[1] and not cells[0] and not any(cells[2:]):

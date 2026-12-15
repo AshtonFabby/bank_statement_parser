@@ -156,9 +156,12 @@ def detect_bank(pdf_file: Union[str, Path, bytes, bytearray, io.BytesIO]) -> Opt
             # the letterhead.
             page1 = pdf[0].get_text() or ""
             _lines = page1.split("\n")
-            identity_zone = "\n".join(
-                _lines[:_IDENTITY_ZONE_HEAD] + _lines[-_IDENTITY_ZONE_TAIL:]
-            )
+            if len(_lines) <= _IDENTITY_ZONE_HEAD + _IDENTITY_ZONE_TAIL:
+                identity_zone = page1
+            else:
+                identity_zone = "\n".join(
+                    _lines[:_IDENTITY_ZONE_HEAD] + _lines[-_IDENTITY_ZONE_TAIL:]
+                )
 
             # 1. Letterhead + footer, trusted only when clearly branded.
             best_parser, best_score, runner_up = _score_text(identity_zone)
