@@ -10,57 +10,31 @@ For each PDF in bank_statement/, this script:
 5. Saves corrected CSV files to parsed/
 """
 
+import argparse
 import io
 import json
-import re
 import sys
 from pathlib import Path
-from pypdf import PdfReader, PdfWriter
+from typing import Optional, Sequence
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 from parsers import detect_bank, get_parser_by_id
+from services.pdf_decryption import PdfPasswordError, decrypt_pdf_bytes
 from services.verification import verify_and_correct
 
 BANK_STATEMENT_DIR = Path(__file__).parent / "bank_statements"
 PARSED_DIR = Path(__file__).parent / "parsed"
 
-_PASS_PATTERN = re.compile(r"_pass=([^_.]+)", re.IGNORECASE)
 
-
-def _unwrap_java_serialized_pdf(contents: bytes) -> bytes:
-    if contents[:2] == b"\xac\xed":
-        pdf_start = contents.find(b"%PDF")
-        if pdf_start > 0:
-            return contents[pdf_start:]
-    return contents
-
-
-def _decrypt_pdf_if_needed(contents: bytes, filename: str) -> tuple[bytes, str]:
-    match = _PASS_PATTERN.search(filename)
-    if not match:
-        return contents, filename
-
-    password = match.group(1)
-    clean_filename = filename[: match.start()] + filename[match.end() :]
-
-    reader = PdfReader(io.BytesIO(contents))
-    if reader.is_encrypted:
-        reader.decrypt(password)
-
-    writer = PdfWriter()
-    for page in reader.pages:
-        writer.add_page(page)
-
-    buf = io.BytesIO()
-    writer.write(buf)
-    return buf.getvalue(), clean_filename
-
-
-def process_file(pdf_path: Path) -> dict:
+def process_file(pdf_path: Path, passwords: Optional[Sequence[str]] = None) -> dict:
     contents = pdf_path.read_bytes()
-    contents = _unwrap_java_serialized_pdf(contents)
-    contents, clean_name = _decrypt_pdf_if_needed(contents, pdf_path.name)
+    try:
+        contents, clean_name = decrypt_pdf_bytes(
+            contents, pdf_path.name, passwords=passwords
+        )
+    except PdfPasswordError as e:
+        return {"error": str(e)}
     detection_buffer = io.BytesIO(contents)
     bank_id = detect_bank(detection_buffer)
 
@@ -87,7 +61,7 @@ def process_file(pdf_path: Path) -> dict:
 
     corrected_df, result = verify_and_correct(
         df,
-        filename=pdf_path.name,
+        filename=clean_name,
         bank_name=account_info.bank,
         bank_id=bank_id,
         account_number=account_info.account_number,
@@ -98,6 +72,17 @@ def process_file(pdf_path: Path) -> dict:
 
 
 def main():
+    arg_parser = argparse.ArgumentParser(description="Verify parsed bank statements.")
+    arg_parser.add_argument(
+        "-p",
+        "--password",
+        action="append",
+        dest="passwords",
+        default=[],
+        help="Optional PDF password (repeatable for multiple accounts).",
+    )
+    args = arg_parser.parse_args()
+
     if not BANK_STATEMENT_DIR.exists():
         print(f"Error: bank_statement directory not found at {BANK_STATEMENT_DIR}")
         sys.exit(1)
@@ -114,7 +99,7 @@ def main():
 
     for pdf_path in pdf_files:
         print(f"\nProcessing: {pdf_path.name}")
-        result = process_file(pdf_path)
+        result = process_file(pdf_path, passwords=args.passwords or None)
 
         if isinstance(result, dict) and "error" in result and "filename" not in result:
             print(f"  Error: {result['error']}")

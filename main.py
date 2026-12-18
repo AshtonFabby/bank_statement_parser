@@ -17,7 +17,7 @@ import tempfile
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Sequence
 from urllib.parse import unquote
 from uuid import uuid4
 
@@ -37,6 +37,11 @@ from services import (
     calculate_revenue,
     calculate_summary,
     verify_and_correct,
+)
+from services.pdf_decryption import (
+    PdfPasswordError,
+    decrypt_pdf_file,
+    extract_password_from_filename,
 )
 
 app = FastAPI(
@@ -125,14 +130,12 @@ def list_banks():
     return {"supported_banks": SUPPORTED_BANKS}
 
 
-_PASS_PATTERN = re.compile(r"_pass=([^_.]+)", re.IGNORECASE)
-
-
 def _error_result(
     filename: str, error: str, status_code: int = 400, bank_name: Optional[str] = None
 ) -> dict:
+    _, clean_filename = extract_password_from_filename(filename)
     return {
-        "filename": filename,
+        "filename": clean_filename,
         "bank_name": bank_name,
         "summary": None,
         "df": None,
@@ -141,52 +144,27 @@ def _error_result(
     }
 
 
-def _normalize_pdf_file(pdf_path: str, filename: str) -> str:
+def _normalize_pdf_file(
+    pdf_path: str, filename: str, passwords: Optional[Sequence[str]] = None
+) -> str:
     """Unwrap Java-serialized wrappers and decrypt password-protected PDFs
     in place on the temp file. Returns the cleaned filename.
-
-    Some bank portals serve statements as Java serialized objects where the
-    PDF byte stream is stored inside a byte[] array; the serialization header
-    is stripped. A `_pass=<password>` segment in the filename triggers
-    decryption via pypdf.
     """
-    with open(pdf_path, "rb") as f:
-        header = f.read(2)
-    if header == b"\xac\xed":
-        contents = Path(pdf_path).read_bytes()
-        pdf_start = contents.find(b"%PDF")
-        if pdf_start > 0:
-            Path(pdf_path).write_bytes(contents[pdf_start:])
-        del contents
-
-    match = _PASS_PATTERN.search(filename)
-    if not match:
-        return filename
-
-    password = match.group(1)
-    clean_filename = filename[: match.start()] + filename[match.end() :]
-
-    reader = PdfReader(io.BytesIO(Path(pdf_path).read_bytes()))
-    if reader.is_encrypted:
-        reader.decrypt(password)
-
-    writer = PdfWriter()
-    for page in reader.pages:
-        writer.add_page(page)
-
-    with open(pdf_path, "wb") as f:
-        writer.write(f)
-    return clean_filename
+    return decrypt_pdf_file(pdf_path, filename, passwords=passwords)
 
 
-def _parse_pdf_path_sync(pdf_path: str, filename: str) -> dict:
+def _parse_pdf_path_sync(
+    pdf_path: str, filename: str, passwords: Optional[Sequence[str]] = None
+) -> dict:
     """Parse a PDF from disk and return a structured result.
 
     Runs in a worker thread — must not raise HTTPException; errors are
     reported via the result dict's `error`/`status_code` fields.
     """
     try:
-        filename = _normalize_pdf_file(pdf_path, filename)
+        filename = _normalize_pdf_file(pdf_path, filename, passwords=passwords)
+    except PdfPasswordError as e:
+        return _error_result(filename, str(e), status_code=400)
     except Exception as e:
         return _error_result(filename, f"Failed to read PDF: {str(e)}")
 
@@ -238,10 +216,15 @@ def _parse_pdf_path_sync(pdf_path: str, filename: str) -> dict:
 
 
 async def _parse_pdf_file(
-    pdf_path: str, filename: str, raise_on_error: bool = True
+    pdf_path: str,
+    filename: str,
+    raise_on_error: bool = True,
+    passwords: Optional[Sequence[str]] = None,
 ) -> dict:
     """Run the blocking parse in a worker thread so the event loop stays free."""
-    result = await anyio.to_thread.run_sync(_parse_pdf_path_sync, pdf_path, filename)
+    result = await anyio.to_thread.run_sync(
+        _parse_pdf_path_sync, pdf_path, filename, passwords
+    )
     if result["error"] and raise_on_error:
         raise HTTPException(
             status_code=result.get("status_code", 400), detail=result["error"]
@@ -249,7 +232,11 @@ async def _parse_pdf_file(
     return result
 
 
-async def process_single_file(file: UploadFile, raise_on_error: bool = True) -> dict:
+async def process_single_file(
+    file: UploadFile,
+    raise_on_error: bool = True,
+    passwords: Optional[Sequence[str]] = None,
+) -> dict:
     """Process a single PDF upload and return parsed data.
 
     The upload is copied to a temp file and parsed from disk so the PDF bytes
@@ -274,7 +261,9 @@ async def process_single_file(file: UploadFile, raise_on_error: bool = True) -> 
             tmp_path = tmp.name
             await file.seek(0)
             await anyio.to_thread.run_sync(shutil.copyfileobj, file.file, tmp)
-        return await _parse_pdf_file(tmp_path, file.filename, raise_on_error)
+        return await _parse_pdf_file(
+            tmp_path, file.filename, raise_on_error, passwords=passwords
+        )
     finally:
         if tmp_path:
             with contextlib.suppress(OSError):
@@ -430,7 +419,11 @@ def _account_source(bank_name: str, account_number) -> str:
     return bank_name
 
 
-async def process_single_url(url: str, raise_on_error: bool = True) -> dict:
+async def process_single_url(
+    url: str,
+    raise_on_error: bool = True,
+    passwords: Optional[Sequence[str]] = None,
+) -> dict:
     """Download a PDF from a URL (streamed to disk, size-capped) and parse it."""
     filename = unquote(url.split("/")[-1].split("?")[0])
     if not filename.lower().endswith(".pdf"):
@@ -475,7 +468,9 @@ async def process_single_url(url: str, raise_on_error: bool = True) -> dict:
                             )
                         tmp.write(chunk)
 
-        return await _parse_pdf_file(tmp_path, filename, raise_on_error)
+        return await _parse_pdf_file(
+            tmp_path, filename, raise_on_error, passwords=passwords
+        )
     except httpx.RequestError as e:
         error_msg = f"Failed to download file: {str(e)}"
         if raise_on_error:
@@ -502,6 +497,105 @@ def _parse_links_field(links: Optional[str]) -> List[str]:
             status_code=400, detail="'links' must be a valid JSON array of URLs."
         )
     return url_list
+
+
+def _parse_passwords_field(
+    password: Optional[str], passwords: Optional[str]
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Parse optional `password` and `passwords` form fields.
+
+    `passwords` may be a JSON array of password strings or a JSON object mapping
+    filenames/URLs (or `"__default__"`) to a password string or array.
+    """
+    global_passwords: list[str] = []
+    per_target: dict[str, list[str]] = {}
+
+    if password is not None and password != "":
+        global_passwords.append(password)
+
+    if not passwords:
+        return global_passwords, per_target
+
+    try:
+        parsed = json.loads(passwords)
+    except json.JSONDecodeError:
+        raise HTTPException(
+            status_code=400,
+            detail="'passwords' must be a valid JSON array of strings or object mapping filenames/URLs to passwords.",
+        )
+
+    if isinstance(parsed, list):
+        if not all(isinstance(item, str) for item in parsed):
+            raise HTTPException(
+                status_code=400,
+                detail="'passwords' array items must all be strings.",
+            )
+        global_passwords.extend(item for item in parsed if item)
+        return global_passwords, per_target
+
+    if isinstance(parsed, dict):
+        for key, value in parsed.items():
+            if not isinstance(key, str):
+                raise HTTPException(
+                    status_code=400,
+                    detail="'passwords' object keys must be strings.",
+                )
+            if isinstance(value, str):
+                vals = [value] if value else []
+            elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+                vals = [item for item in value if item]
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="'passwords' object values must be strings or arrays of strings.",
+                )
+            if not vals:
+                continue
+            if key == "__default__":
+                global_passwords.extend(vals)
+            else:
+                per_target.setdefault(key, []).extend(vals)
+        return global_passwords, per_target
+
+    raise HTTPException(
+        status_code=400,
+        detail="'passwords' must be a JSON array of strings or object mapping filenames/URLs to passwords.",
+    )
+
+
+def _resolve_passwords_for_target(
+    keys: Sequence[Optional[str]],
+    global_passwords: Sequence[str],
+    per_target: dict[str, list[str]],
+) -> list[str]:
+    """Return ordered, deduplicated passwords for a given upload or URL."""
+    resolved: list[str] = []
+    seen: set[str] = set()
+
+    def _add_all(items: Sequence[str]) -> None:
+        for item in items:
+            if item and item not in seen:
+                seen.add(item)
+                resolved.append(item)
+
+    for key in keys:
+        if key and key in per_target:
+            _add_all(per_target[key])
+    _add_all(global_passwords)
+    return resolved
+
+
+def _file_target_keys(filename: Optional[str]) -> list[str]:
+    if not filename:
+        return []
+    _, clean = extract_password_from_filename(filename)
+    return [filename, clean]
+
+
+def _url_target_keys(url: str) -> list[str]:
+    raw_name = unquote(url.split("/")[-1].split("?")[0])
+    _, clean = extract_password_from_filename(raw_name)
+    return [url, raw_name, clean]
 
 
 def _check_file_count(total_count: int) -> None:
@@ -589,12 +683,15 @@ def _build_parse_zip_sync(results: list, errors: list, timestamp: str) -> io.Byt
 async def parse_statement(
     files: Optional[List[UploadFile]] = File(None),
     links: Optional[str] = Form(None),
+    password: Optional[str] = Form(None),
+    passwords: Optional[str] = Form(None),
 ):
     """Parse one or more bank statement PDFs and return combined Excel + summary PDF in a ZIP file.
 
     Accepts either:
     - `files`: one or more PDF file uploads (multipart form)
     - `links`: JSON array of PDF URLs (form field), e.g. `["https://...","https://..."]`
+    - `password` / `passwords`: optional decryption password string or JSON list/map
     """
     if not files and not links:
         raise HTTPException(
@@ -602,6 +699,7 @@ async def parse_statement(
         )
 
     url_list = _parse_links_field(links)
+    global_passwords, per_target_passwords = _parse_passwords_field(password, passwords)
     total_count = len(files or []) + len(url_list)
     _check_file_count(total_count)
     raise_on_error = total_count == 1
@@ -610,12 +708,30 @@ async def parse_statement(
         try:
             all_results = []
             for f in (files or []):
+                target_passwords = _resolve_passwords_for_target(
+                    _file_target_keys(f.filename),
+                    global_passwords,
+                    per_target_passwords,
+                )
                 all_results.append(
-                    await process_single_file(f, raise_on_error=raise_on_error)
+                    await process_single_file(
+                        f,
+                        raise_on_error=raise_on_error,
+                        passwords=target_passwords,
+                    )
                 )
             for u in url_list:
+                target_passwords = _resolve_passwords_for_target(
+                    _url_target_keys(u),
+                    global_passwords,
+                    per_target_passwords,
+                )
                 all_results.append(
-                    await process_single_url(u, raise_on_error=raise_on_error)
+                    await process_single_url(
+                        u,
+                        raise_on_error=raise_on_error,
+                        passwords=target_passwords,
+                    )
                 )
 
             results = [r for r in all_results if not r["error"]]
@@ -651,12 +767,15 @@ async def parse_statement(
 async def parse_statement_json(
     files: Optional[List[UploadFile]] = File(None),
     links: Optional[str] = Form(None),
+    password: Optional[str] = Form(None),
+    passwords: Optional[str] = Form(None),
 ):
     """Parse one or more bank statement PDFs and return JSON response.
 
     Accepts either:
     - `files`: one or more PDF file uploads (multipart form)
     - `links`: JSON array of PDF URLs (form field), e.g. `["https://...","https://..."]`
+    - `password` / `passwords`: optional decryption password string or JSON list/map
     """
     if not files and not links:
         raise HTTPException(
@@ -664,6 +783,7 @@ async def parse_statement_json(
         )
 
     url_list = _parse_links_field(links)
+    global_passwords, per_target_passwords = _parse_passwords_field(password, passwords)
     total_count = len(files or []) + len(url_list)
     _check_file_count(total_count)
     raise_on_error = total_count == 1
@@ -672,12 +792,30 @@ async def parse_statement_json(
         try:
             all_results = []
             for f in (files or []):
+                target_passwords = _resolve_passwords_for_target(
+                    _file_target_keys(f.filename),
+                    global_passwords,
+                    per_target_passwords,
+                )
                 all_results.append(
-                    await process_single_file(f, raise_on_error=raise_on_error)
+                    await process_single_file(
+                        f,
+                        raise_on_error=raise_on_error,
+                        passwords=target_passwords,
+                    )
                 )
             for u in url_list:
+                target_passwords = _resolve_passwords_for_target(
+                    _url_target_keys(u),
+                    global_passwords,
+                    per_target_passwords,
+                )
                 all_results.append(
-                    await process_single_url(u, raise_on_error=raise_on_error)
+                    await process_single_url(
+                        u,
+                        raise_on_error=raise_on_error,
+                        passwords=target_passwords,
+                    )
                 )
 
             response = await anyio.to_thread.run_sync(
@@ -1072,6 +1210,8 @@ async def generate_full_prevet(
     links: Optional[str] = Form(None),
     transactions: Optional[str] = Form(None),
     transactions_file: Optional[UploadFile] = File(None),
+    password: Optional[str] = Form(None),
+    passwords: Optional[str] = Form(None),
 ):
     """Generate a combined PDF with the PreVet form on top and bank analysis below.
 
@@ -1112,6 +1252,8 @@ async def generate_full_prevet(
         records = _decode_report_input(raw_transactions)
         del raw_transactions
 
+    global_passwords, per_target_passwords = _parse_passwords_field(password, passwords)
+
     async with _HEAVY_SEMAPHORE:
         try:
             parsed_results = None
@@ -1121,8 +1263,17 @@ async def generate_full_prevet(
                 _check_file_count(len(url_list))
                 parsed_results = []
                 for u in url_list:
+                    target_passwords = _resolve_passwords_for_target(
+                        _url_target_keys(u),
+                        global_passwords,
+                        per_target_passwords,
+                    )
                     parsed_results.append(
-                        await process_single_url(u, raise_on_error=False)
+                        await process_single_url(
+                            u,
+                            raise_on_error=False,
+                            passwords=target_passwords,
+                        )
                     )
 
             output_buffer = await anyio.to_thread.run_sync(
